@@ -10,7 +10,7 @@
       "name": "Good Proxy",
       "description": "Сборщик рабочих прокси из открытых источников.",
       "author": "@MouXoziain & Gemini",
-      "version": "2.6.0",
+      "version": "2.6.1",
       "category": [
         "tools"
       ],
@@ -18,16 +18,16 @@
       "app_version": ">=12.5.1",
       "sdk_version": ">=1.4.4.3",
       "icon": "OliverEmoji/21",
-      "sha256": "3076f019395b3d3442e78db6b64e6ba17f57eda0a326d7a3b731410469062325",
+      "sha256": "a0c7b97dcbb6189959f4b91a32c460a78bac7b38d627b30f816c321ac08d0f46",
       "size": 162451,
-      "updated_at": "2026-12-08T14:33:18Z"
+      "updated_at": "2026-12-08T14:41:34Z"
     },
     {
       "id": "good_proxy_speed",
       "name": "Good Proxy Speed",
       "description": "Замер реальной скорости скачивания Telegram-прокси (одиночный и пакетный тест с TCP Window Warmup).",
       "author": "@MouXoziain & Gemini",
-      "version": "1.3.0",
+      "version": "1.3.1",
       "category": [
         "tools"
       ],
@@ -35,9 +35,9 @@
       "app_version": ">=12.5.1",
       "sdk_version": ">=1.4.4.3",
       "icon": "msg2_speed",
-      "sha256": "6df78ac394ea0b7d7579ac706fef389d984c1e15505ab1b0b8dd994a6f93f006",
-      "size": 98492,
-      "updated_at": "2026-12-08T14:33:18Z"
+      "sha256": "5c45f0c9a0886b5be92bfc39e0b76fe5bbf85a5d6c4990bfdb5f5baca41cbe6f",
+      "size": 105090,
+      "updated_at": "2026-12-08T14:41:34Z"
     },
     {
       "id": "th3_proxy_tools",
@@ -53,7 +53,7 @@
       "icon": "exteraPlugins/1",
       "sha256": "38e2e4434a2aa245a70dd2ec7845eeb8fe423b111b4de76c79248c1480b7642d",
       "size": 95376,
-      "updated_at": "2026-12-08T14:33:18Z"
+      "updated_at": "2026-12-08T14:41:34Z"
     }
   ]
 }
