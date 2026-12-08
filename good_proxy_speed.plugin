@@ -22,7 +22,7 @@ __id__ = "good_proxy_speed"
 __name__ = "Good Proxy Speed"
 __description__ = "Замер реальной скорости скачивания Telegram-прокси (одиночный и пакетный тест с TCP Window Warmup)."
 __author__ = "@MouXoziain & Gemini"
-__version__ = "1.2.3"
+__version__ = "1.3.0"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
 __icon__ = "msg2_speed"
@@ -145,10 +145,15 @@ def _resolve_class(name):
 
 
 def _speed_rows_base_offset(orig_count, current_count, main_rows=0):
-    """Return row offset where speed rows start: orig+7 if good_proxy is active, else orig."""
+    """Return row offset where speed rows start: orig + main_rows if good_proxy is active, else orig."""
     orig = int(orig_count or 0)
     cur = int(current_count or 0)
-    return orig + 7 if (cur >= orig + 7 or int(main_rows or 0) >= 7) else orig
+    m_rows = int(main_rows or 0)
+    if m_rows > 0:
+        return orig + m_rows
+    if cur >= orig + 4:
+        return orig + min(cur - orig, 7)
+    return orig
 
 
 def _log(msg):
@@ -377,6 +382,164 @@ def _send_download_request(cm, req, delegate, flags, dc_id, connection_type):
     return int(cm.sendRequest(req, delegate, flags_i, conn_i))
 
 
+def _get_shared_config_proxy_list(SC):
+    try:
+        return getattr(SC, "proxyList", None) or get_private_field(SC, "proxyList")
+    except Exception:
+        return None
+
+
+def _proxy_item_available(item):
+    for accessor in ("isAvailable", "getAvailable"):
+        try:
+            method = getattr(item, accessor, None)
+            if callable(method):
+                value = method()
+                if value is not None:
+                    return bool(value)
+        except Exception:
+            pass
+    try:
+        value = getattr(item, "available", None)
+        if value is None:
+            value = get_private_field(item, "available")
+        if value is not None:
+            return bool(value)
+    except Exception:
+        pass
+    return None
+
+
+def _proxy_item_checking(item):
+    for accessor in ("isChecking", "getChecking"):
+        try:
+            method = getattr(item, accessor, None)
+            if callable(method):
+                value = method()
+                if value is not None:
+                    return bool(value)
+        except Exception:
+            pass
+    try:
+        value = getattr(item, "checking", None)
+        if value is None:
+            value = get_private_field(item, "checking")
+        if value is not None:
+            return bool(value)
+    except Exception:
+        pass
+    return False
+
+
+def _proxy_item_check_time(item):
+    for accessor in ("getAvailableCheckTime", "getLastCheckTime"):
+        try:
+            method = getattr(item, accessor, None)
+            if callable(method):
+                value = method()
+                if value is not None:
+                    return int(value)
+        except Exception:
+            pass
+    for field_name in ("availableCheckTime", "lastCheckTime"):
+        try:
+            value = getattr(item, field_name, None)
+            if value is None:
+                value = get_private_field(item, field_name)
+            if value is not None:
+                return int(value)
+        except Exception:
+            pass
+    return None
+
+
+def _proxy_item_ping(item):
+    for accessor in ("getPing",):
+        try:
+            method = getattr(item, accessor, None)
+            if callable(method):
+                value = method()
+                if value is not None:
+                    return int(value)
+        except Exception:
+            pass
+    try:
+        value = getattr(item, "ping", None)
+        if value is None:
+            value = get_private_field(item, "ping")
+        if value is not None:
+            return int(value)
+    except Exception:
+        pass
+    return 0
+
+
+def _proxy_item_check_status(item):
+    """True (пропингован и отвечает), False (пропингован и не отвечает), None (не пропингован / проверяется)."""
+    if item is None:
+        return None
+    if _proxy_item_checking(item):
+        return None
+    checked_at = _proxy_item_check_time(item)
+    available = _proxy_item_available(item)
+    if checked_at is not None:
+        if checked_at <= 0:
+            return None
+        if available is not None:
+            return bool(available)
+        return True if _proxy_item_ping(item) > 0 else None
+    if available is True or _proxy_item_ping(item) > 0:
+        return True
+    return None
+
+
+def _collect_native_statuses(records_by_source):
+    status_by_key = {}
+    checking_keys = set()
+    for records in records_by_source or ():
+        for item, key in records or ():
+            if not key or item is None:
+                continue
+            try:
+                if _proxy_item_checking(item):
+                    checking_keys.add(key)
+                    status_by_key.pop(key, None)
+                    continue
+                if key in checking_keys:
+                    continue
+                st = _proxy_item_check_status(item)
+                if st is None:
+                    continue
+                if st is True:
+                    status_by_key[key] = True
+                elif key not in status_by_key:
+                    status_by_key[key] = False
+            except Exception:
+                continue
+    return status_by_key, checking_keys
+
+
+def _format_bulk_speed_report(results, total_targets, failed_count, cancelled=False, limit=15):
+    """Форматирует итоговый отчёт пакетного замера скорости, отсортированный по убыванию скорости."""
+    sorted_res = sorted(results or (), key=lambda r: float(r[0]), reverse=True)
+    header = (
+        f"Пакетный замер отменён. Замерено {len(sorted_res)} из {int(total_targets)} ответивших прокси"
+        if cancelled
+        else f"Замерено {len(sorted_res)} из {int(total_targets)} ответивших прокси"
+    )
+    if failed_count:
+        header += f" (ошибок/таймаутов: {int(failed_count)})"
+    header += "."
+    if not sorted_res:
+        return header
+    lines = [header, "", "Рейтинг по скорости:"]
+    for idx, (_mbps, speed_text, label) in enumerate(sorted_res[:limit], start=1):
+        lines.append(f"{idx}. {speed_text} — {label}")
+    if len(sorted_res) > limit:
+        lines.append(f"… и ещё {len(sorted_res) - limit}")
+    return "\n".join(lines)
+
+
 def _proxy_key(host, port, secret="", proxy_type="mtproto"):
     p_type = str(proxy_type or "mtproto").lower()
     if p_type == "web" or int(port or 0) == 0:
@@ -514,6 +677,7 @@ class GoodProxySpeedPlugin(BasePlugin):
             self._speed_context = None
             self._bulk_speed_busy = False
             self._bulk_speed_state = None
+            self._bulk_cancel_event = threading.Event()
             plugin = self
 
             _log(f"Plugin v{__version__} loading...")
@@ -542,8 +706,9 @@ class GoodProxySpeedPlugin(BasePlugin):
                         return int(get_private_field(act, "rowCount") or 0) if act else None
 
                     def _speed_base_for_act(act, orig):
-                        if int(getattr(sys, "_good_proxy_active_rows", 0) or 0) >= 7:
-                            return orig + 7
+                        main_rows = int(getattr(sys, "_good_proxy_active_rows", 0) or 0)
+                        if main_rows > 0:
+                            return orig + main_rows
                         if act is None:
                             return orig
                         rel_offset = plugin._speed_base_offsets.get(id(act), 0)
@@ -579,7 +744,7 @@ class GoodProxySpeedPlugin(BasePlugin):
                             act = get_private_field(param.thisObject, "this$0")
                             if act is not None:
                                 plugin._speed_base_offsets[id(act)] = base - orig
-                            param.setResult(Integer(base + 3))
+                            param.setResult(Integer(base + 4))
 
                     class SpeedViewTypeHook(MethodHook):
                         def before_hooked_method(self, param):
@@ -589,7 +754,7 @@ class GoodProxySpeedPlugin(BasePlugin):
                                 act = get_private_field(param.thisObject, "this$0")
                                 base = _speed_base_for_act(act, orig)
                                 rel = int(param.args[0]) - base
-                                if 0 <= rel < 3:
+                                if 0 <= rel < 4:
                                     param.setResult(Integer(0 if rel == 0 else 1))
 
                     class SpeedBindHook(MethodHook):
@@ -600,7 +765,7 @@ class GoodProxySpeedPlugin(BasePlugin):
                                 act = get_private_field(param.thisObject, "this$0")
                                 base = _speed_base_for_act(act, orig)
                                 rel = int(param.args[1]) - base
-                                if 0 <= rel < 3:
+                                if 0 <= rel < 4:
                                     param.setResult(None)
 
                         def after_hooked_method(self, param):
@@ -611,7 +776,7 @@ class GoodProxySpeedPlugin(BasePlugin):
                             act = get_private_field(param.thisObject, "this$0")
                             base = _speed_base_for_act(act, orig)
                             rel = int(param.args[1]) - base
-                            if rel not in (1, 2):
+                            if rel not in (1, 2, 3):
                                 return
                             holder = param.args[0]
                             if holder is None:
@@ -622,6 +787,9 @@ class GoodProxySpeedPlugin(BasePlugin):
                                     cell.setText("Замер скорости активного прокси", True)
                                     _apply_icon(cell, "textView", "msg2_speed")
                                 elif rel == 2:
+                                    cell.setText("Замер скорости всех ответивших", True)
+                                    _apply_icon(cell, "textView", "msg2_speed")
+                                elif rel == 3:
                                     cell.setText("Сгенерировать тестовый файл", True)
                                     _apply_icon(cell, "textView", "msg_download")
                             except Exception as e:
@@ -638,7 +806,7 @@ class GoodProxySpeedPlugin(BasePlugin):
                                 act = get_private_field(param.thisObject, "this$0")
                                 base = _speed_base_for_act(act, orig)
                                 rel = int(holder.getAdapterPosition()) - base
-                                if 0 <= rel < 3:
+                                if 0 <= rel < 4:
                                     param.setResult(_jbox_bool(True))
 
                     class SpeedIdHook(MethodHook):
@@ -649,7 +817,7 @@ class GoodProxySpeedPlugin(BasePlugin):
                                 act = get_private_field(param.thisObject, "this$0")
                                 base = _speed_base_for_act(act, orig)
                                 rel = int(param.args[0]) - base
-                                if 0 <= rel < 3:
+                                if 0 <= rel < 4:
                                     param.setResult(_jbox_long(-200 - (base - orig + rel)))
 
                     class SpeedClickHook(MethodHook):
@@ -675,11 +843,13 @@ class GoodProxySpeedPlugin(BasePlugin):
                                         orig = int(get_private_field(act, "rowCount") or 0)
                                         base = _speed_base_for_act(act, orig)
                                         rel = pos - base
-                                        if rel < 0 or rel >= 3:
+                                        if rel < 0 or rel >= 4:
                                             return old_l.onItemClick(view, pos) if old_l else None
                                         if rel == 1:
                                             plugin._on_check_current_proxy_speed(None)
                                         elif rel == 2:
+                                            plugin._on_check_all_proxy_speeds_click(None)
+                                        elif rel == 3:
                                             plugin._on_generate_speed_file_click(None)
 
                                 lv.setOnItemClickListener(SpeedPMClickListener())
@@ -743,6 +913,12 @@ class GoodProxySpeedPlugin(BasePlugin):
                 ev.set()
             except Exception:
                 pass
+        bulk_ev = getattr(self, "_bulk_cancel_event", None)
+        if bulk_ev is not None:
+            try:
+                bulk_ev.set()
+            except Exception:
+                pass
         timer = getattr(self, "_update_timer", None)
         if timer is not None:
             try:
@@ -791,7 +967,12 @@ class GoodProxySpeedPlugin(BasePlugin):
             except Exception as e:
                 _log(f"create_settings Selector error: {e}")
 
-            # «Сгенерировать тестовый файл» перенесено в меню выбора прокси
+            rows.append(Text(
+                text="Замер скорости всех ответивших",
+                subtext="Поочерёдно замеряет все пропингованные рабочие прокси и записывает скорость.",
+                icon="msg2_speed",
+                on_click=self._on_check_all_proxy_speeds_click,
+            ))
             rows.append(Switch(
                 key="speed_test_set_proxy_name",
                 text="Записывать скорость в название",
@@ -1618,6 +1799,14 @@ class GoodProxySpeedPlugin(BasePlugin):
                         cm.cancelRequest(int(rid), True)
                     except Exception:
                         pass
+                done_ev = ctx.get("done_event")
+                bulk_box = ctx.get("bulk_result")
+                if bulk_box is not None:
+                    bulk_box["error"] = "cancelled" if cancelled else str(error)[:180]
+                    bulk_box["cancelled"] = bool(cancelled)
+                if done_ev is not None:
+                    done_ev.set()
+                    return False
                 if cancelled:
                     return _notify("info", "Тест скорости отменён.")
                 return _notify("error", f"Тест скорости не завершён: {str(error)[:180]}")
@@ -1633,6 +1822,8 @@ class GoodProxySpeedPlugin(BasePlugin):
                 "port": ctx.get("port", 0),
             }
             host_label = ctx.get("host")
+            done_ev = ctx.get("done_event")
+            bulk_box = ctx.get("bulk_result")
 
             def _apply_name_and_notify():
                 name_updated = False
@@ -1643,6 +1834,13 @@ class GoodProxySpeedPlugin(BasePlugin):
                         self._refresh_proxy_name_ui()
                 except Exception as ui_err:
                     _log(f"apply proxy speed name on UI thread error: {ui_err}")
+                if bulk_box is not None:
+                    bulk_box["speed_mbps"] = speed_mbps
+                    bulk_box["speed_text"] = speed_text
+                    bulk_box["name_updated"] = name_updated
+                if done_ev is not None:
+                    done_ev.set()
+                    return
                 msg = f"{host_label}: {speed_text}."
                 if name_updated:
                     msg += " Скорость записана в имя прокси."
@@ -1652,21 +1850,338 @@ class GoodProxySpeedPlugin(BasePlugin):
             return True
         except Exception as e:
             _log(f"finish speed context error: {e}")
+            done_ev = ctx.get("done_event") if isinstance(ctx, dict) else None
+            if done_ev is not None:
+                done_ev.set()
+
+    def _switch_active_proxy(self, SC, proxy_controller, item, enabled=True):
+        """Безопасно переключает активный прокси на UI-потоке."""
+        ready = threading.Event()
+        ok = [False]
+
+        def _do_switch():
+            try:
+                switched_by_controller = False
+                if proxy_controller is not None:
+                    if enabled and item is not None:
+                        for m_name in ("setCurrentProxy", "selectProxy", "setProxy"):
+                            m = getattr(proxy_controller, m_name, None)
+                            if callable(m):
+                                try:
+                                    m(item)
+                                    switched_by_controller = True
+                                    break
+                                except Exception:
+                                    pass
+                    for m_name in ("setProxyEnabled", "enableProxy"):
+                        m = getattr(proxy_controller, m_name, None)
+                        if callable(m):
+                            try:
+                                m(bool(enabled))
+                                break
+                            except Exception:
+                                pass
+
+                try:
+                    if item is not None:
+                        SC.currentProxy = item
+                    if hasattr(SC, "setProxyEnabled") and callable(SC.setProxyEnabled):
+                        SC.setProxyEnabled(bool(enabled))
+                    else:
+                        SC.proxyEnabled = bool(enabled)
+                except Exception:
+                    pass
+
+                # Явно применяем настройки в ConnectionsManager для MTProto/SOCKS5
+                try:
+                    ConnectionsManager = jclass("org.telegram.tgnet.ConnectionsManager")
+                    if enabled and item is not None:
+                        host, port, secret, p_type = _proxy_item_values(item)
+                        is_web = str(p_type or "").lower() == "web"
+                        if host and port and not is_web:
+                            user = str(getattr(item, "username", "") or get_private_field(item, "username") or "")
+                            pwd = str(getattr(item, "password", "") or get_private_field(item, "password") or "")
+                            ConnectionsManager.setProxySettings(True, str(host), int(port), user, pwd, str(secret or ""))
+                        elif not switched_by_controller:
+                            ConnectionsManager.setProxySettings(False, "", 0, "", "", "")
+                    elif not enabled:
+                        ConnectionsManager.setProxySettings(False, "", 0, "", "", "")
+                except Exception as e:
+                    _log(f"ConnectionsManager.setProxySettings warn: {e}")
+
+                try:
+                    NotificationCenter = jclass("org.telegram.messenger.NotificationCenter")
+                    NotificationCenter.getGlobalInstance().postNotificationName(
+                        NotificationCenter.proxySettingsChanged
+                    )
+                except Exception:
+                    pass
+                ok[0] = True
+            except Exception as e:
+                _log(f"switch active proxy error: {e}")
+            finally:
+                ready.set()
+
+        run_on_ui_thread(_do_switch)
+        ready.wait(timeout=5.0)
+        return ok[0]
+
+    def _wait_connection_ready(self, cm, timeout_sec=8.0):
+        """Короткое ожидание подключения Telegram после переключения прокси."""
+        deadline = time.monotonic() + float(timeout_sec)
+        # Небольшая пауза, чтобы старое соединение успело переключиться на новый прокси
+        if self._unload_event.wait(1.2) or self._bulk_cancel_event.is_set():
+            return False
+        while time.monotonic() < deadline:
+            if getattr(self, "_unloaded", False) or self._bulk_cancel_event.is_set():
+                return False
+            try:
+                state = int(cm.getConnectionState())
+                # ConnectionStateConnected = 3, ConnectionStateUpdating = 5
+                if state in (3, 5):
+                    return True
+            except Exception:
+                return True
+            if self._unload_event.wait(0.4) or self._bulk_cancel_event.is_set():
+                return False
+        return True
+
+    def _measure_single_proxy_for_bulk(self, record, message_id, requested_bytes, size_label, cm, ConnectionsManager, current_user_id):
+        done_ev = threading.Event()
+        bulk_box = {"speed_mbps": None, "speed_text": "", "error": None, "cancelled": False}
+        now = time.monotonic()
+        ctx = {
+            "active": True,
+            "lock": threading.RLock(),
+            "delegates": [],
+            "request_ids": [],
+            "cm": cm,
+            "connections_class": ConnectionsManager,
+            "host": str(record["host"]),
+            "port": int(record["port"] or 0),
+            "proxy_item": record["item"],
+            "secret": str(record["secret"] or ""),
+            "proxy_type": str(record["proxy_type"] or ""),
+            "proxy_settings": _proxy_settings_for_item(
+                record["item"], record["host"], record["port"], record["secret"], record["proxy_type"]
+            ),
+            "message_id": int(message_id),
+            "retried_message_lookup": False,
+            "current_user_id": current_user_id,
+            "requested_bytes": int(requested_bytes),
+            "size_label": size_label,
+            "created_at": now,
+            "deadline": now + 45.0,
+            "measure_started": 0.0,
+            "file_size": 0,
+            "target_bytes": 0,
+            "chunk_size": 512 * 1024,
+            "loc": None,
+            "dc_id": 0,
+            "conn_types": (2, 2),
+            "queue": [],
+            "in_flight": 0,
+            "max_in_flight": 2,
+            "next_conn_idx": 0,
+            "warmup_mode": False,
+            "warmup_done": False,
+            "measured_bytes": 0,
+            "migrated": False,
+            "timer": None,
+            "done_event": done_ev,
+            "bulk_result": bulk_box,
+        }
+        self._speed_context = ctx
+        self._arm_speed_timer(ctx, timeout_sec=15.0, reason="Таймаут ответа прокси (15 сек).")
+        try:
+            self._request_speed_message(ctx, message_id)
+        except Exception as e:
+            self._finish_speed_context(ctx, error=f"Ошибка запроса: {type(e).__name__}")
+        done_ev.wait(timeout=50.0)
+        if ctx.get("active", False):
+            self._finish_speed_context(ctx, error="Таймаут замера прокси.")
+        return bulk_box
 
     def _on_check_all_proxy_speeds_click(self, _view=None):
-        # Замер скорости работает только через активный прокси клиента; пакетный режим
-        # потребовал бы переключать активный прокси для каждого узла — не реализован.
-        # Честное сообщение вместо ложного отчёта об успехе.
-        return _notify(
-            "info",
-            "Пакетный замер недоступен, используйте одиночный: включите нужный прокси и нажмите «Проверить скорость».",
-        )
+        if getattr(self, "_unloaded", False):
+            return
+        if getattr(self, "_bulk_speed_busy", False):
+            self._bulk_cancel_event.set()
+            active_ctx = getattr(self, "_speed_context", None)
+            if active_ctx is not None:
+                self._finish_speed_context(active_ctx, cancelled=True)
+            return _notify("info", "Останавливаю пакетный замер и возвращаю исходный прокси…")
+        if getattr(self, "_speed_context", None) is not None:
+            return _notify("info", "Одиночный тест скорости уже выполняется. Дождитесь завершения или отмените его.")
+        self._bulk_speed_busy = True
+        self._bulk_cancel_event.clear()
+        _notify("info", "Подготавливаю пакетный замер всех ответивших прокси…")
+        t = threading.Thread(target=self._run_bulk_speed_test, name="GoodProxyBulkSpeed", daemon=True)
+        t.start()
 
     def _run_bulk_speed_test(self):
-        # Пакетный замер не реализован: скорость меряется только на активном
-        # прокси клиента. Честное сообщение вместо ложного отчёта об успехе.
-        self._bulk_speed_busy = False
-        _notify(
-            "info",
-            "Пакетный замер недоступен, используйте одиночный: включите нужный прокси и нажмите «Проверить скорость».",
-        )
+        SC = None
+        proxy_controller = None
+        original_proxy = None
+        original_enabled = False
+        switched_any = False
+        try:
+            message_id = self._get_speed_test_message_id()
+            if message_id <= 0:
+                return _notify(
+                    "error",
+                    "Тестовый файл не найден. Нажмите «Сгенерировать тестовый файл» в меню прокси.",
+                )
+
+            SC = _shared_config()
+            proxy_controller = _get_proxy_controller()
+            controller_list = _get_proxy_list(SC, proxy_controller)
+            count = _proxy_list_size(controller_list)
+            if controller_list is None or not count:
+                return _notify("info", "Список прокси пуст; замерять нечего.")
+
+            # Сохраняем исходный прокси пользователя, чтобы вернуть его в finally
+            original_enabled = bool(getattr(SC, "proxyEnabled", False))
+            try:
+                en_fn = getattr(SC, "isProxyEnabled", None)
+                if callable(en_fn):
+                    original_enabled = bool(en_fn())
+            except Exception:
+                pass
+            if proxy_controller is not None:
+                try:
+                    getter = getattr(proxy_controller, "getCurrentProxy", None)
+                    if callable(getter):
+                        original_proxy = getter()
+                except Exception:
+                    pass
+            if original_proxy is None:
+                original_proxy = getattr(SC, "currentProxy", None)
+
+            controller_records = []
+            controller_items = []
+            seen_keys = set()
+            for index in range(count):
+                item = _proxy_list_item(controller_list, index)
+                if item is None:
+                    continue
+                try:
+                    host, port, secret, proxy_type = _proxy_item_values(item)
+                    if not host or not (port or str(proxy_type or "").lower() == "web"):
+                        continue
+                    key = _proxy_key(host, port, secret, proxy_type)
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    controller_records.append({
+                        "item": item,
+                        "host": host,
+                        "port": port,
+                        "secret": secret,
+                        "proxy_type": proxy_type,
+                        "key": key,
+                    })
+                    controller_items.append((item, key))
+                except Exception:
+                    continue
+
+            shared_items = []
+            shared_list = _get_shared_config_proxy_list(SC)
+            shared_count = _proxy_list_size(shared_list)
+            if shared_list is not None and shared_count:
+                for index in range(shared_count):
+                    item = _proxy_list_item(shared_list, index)
+                    if item is None:
+                        continue
+                    try:
+                        host, port, secret, proxy_type = _proxy_item_values(item)
+                        if not host or not (port or str(proxy_type or "").lower() == "web"):
+                            continue
+                        key = _proxy_key(host, port, secret, proxy_type)
+                        if key in seen_keys:
+                            shared_items.append((item, key))
+                    except Exception:
+                        continue
+
+            snap_ready = threading.Event()
+            snap_box = [({}, set())]
+
+            def _read_statuses():
+                try:
+                    snap_box[0] = _collect_native_statuses((controller_items, shared_items))
+                finally:
+                    snap_ready.set()
+
+            run_on_ui_thread(_read_statuses)
+            snap_ready.wait(timeout=5.0)
+            status_by_key, _checking = snap_box[0]
+
+            targets = [r for r in controller_records if status_by_key.get(r["key"]) is True]
+            if not targets:
+                return _notify(
+                    "info",
+                    "Нет пропингованных ответивших прокси. Откройте список прокси, дождитесь пинга и повторите.",
+                )
+
+            try:
+                chunks_idx = int(self.get_setting("speed_test_chunks", 2))
+            except Exception:
+                chunks_idx = 2
+            sizes = [2 * 1024 * 1024, 5 * 1024 * 1024, 10 * 1024 * 1024]
+            labels = ["2 МБ", "5 МБ", "10 МБ"]
+            if chunks_idx < 0 or chunks_idx >= len(sizes):
+                chunks_idx = 2
+            requested_bytes = sizes[chunks_idx]
+            size_label = labels[chunks_idx]
+
+            UserConfig = jclass("org.telegram.messenger.UserConfig")
+            ConnectionsManager = jclass("org.telegram.tgnet.ConnectionsManager")
+            cm = ConnectionsManager.getInstance(UserConfig.selectedAccount)
+            try:
+                current_user_id = int(get_user_config().getClientUserId())
+            except Exception:
+                current_user_id = 0
+
+            results = []
+            failed_count = 0
+            total = len(targets)
+
+            for idx, record in enumerate(targets, start=1):
+                if getattr(self, "_unloaded", False) or self._bulk_cancel_event.is_set():
+                    break
+                label = f"{record['host']}:{record['port']}" if record["port"] else str(record["host"])
+                _notify("info", f"Пакетный замер {idx}/{total}: {label} ({size_label})… (повторное нажатие — отмена)")
+                if not self._switch_active_proxy(SC, proxy_controller, record["item"], enabled=True):
+                    failed_count += 1
+                    continue
+                switched_any = True
+                if not self._wait_connection_ready(cm, timeout_sec=8.0):
+                    break
+                res = self._measure_single_proxy_for_bulk(
+                    record, message_id, requested_bytes, size_label, cm, ConnectionsManager, current_user_id
+                )
+                if res.get("cancelled"):
+                    break
+                if res.get("speed_mbps") is not None:
+                    results.append((res["speed_mbps"], res["speed_text"], label))
+                else:
+                    failed_count += 1
+
+            cancelled = bool(self._bulk_cancel_event.is_set())
+            report = _format_bulk_speed_report(results, total, failed_count, cancelled=cancelled)
+            run_on_ui_thread(lambda r=report: _show_modal_alert("Результаты пакетного замера", r, "Понятно"))
+        except Exception as e:
+            _log(f"bulk speed test error: {e}")
+            _notify("error", f"Сбой пакетного замера: {type(e).__name__}: {str(e)[:140]}")
+        finally:
+            if switched_any and SC is not None:
+                try:
+                    self._switch_active_proxy(SC, proxy_controller, original_proxy, enabled=original_enabled)
+                except Exception as e:
+                    _log(f"restore original proxy error: {e}")
+            try:
+                self._save_native_proxy_speed_names()
+                self._refresh_proxy_name_ui()
+            except Exception:
+                pass
+            self._bulk_speed_busy = False
