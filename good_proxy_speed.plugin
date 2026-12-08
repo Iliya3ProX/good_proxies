@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import random
 import re
@@ -22,7 +23,7 @@ __id__ = "good_proxy_speed"
 __name__ = "Good Proxy Speed"
 __description__ = "Замер реальной скорости скачивания Telegram-прокси (одиночный и пакетный тест с TCP Window Warmup)."
 __author__ = "@MouXoziain & Gemini"
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
 __icon__ = "msg2_speed"
@@ -678,6 +679,7 @@ class GoodProxySpeedPlugin(BasePlugin):
             self._bulk_speed_busy = False
             self._bulk_speed_state = None
             self._bulk_cancel_event = threading.Event()
+            self._speed_map = self._load_speed_map()
             plugin = self
 
             _log(f"Plugin v{__version__} loading...")
@@ -773,15 +775,22 @@ class GoodProxySpeedPlugin(BasePlugin):
                                 return
                             if (orig := _speed_orig_count(param)) is None:
                                 return
-                            act = get_private_field(param.thisObject, "this$0")
-                            base = _speed_base_for_act(act, orig)
-                            rel = int(param.args[1]) - base
-                            if rel not in (1, 2, 3):
-                                return
+                            pos = int(param.args[1])
                             holder = param.args[0]
                             if holder is None:
                                 return
                             cell = holder.itemView
+                            if pos < orig:
+                                try:
+                                    plugin._decorate_proxy_cell_with_speed(cell)
+                                except Exception:
+                                    pass
+                                return
+                            act = get_private_field(param.thisObject, "this$0")
+                            base = _speed_base_for_act(act, orig)
+                            rel = pos - base
+                            if rel not in (1, 2, 3):
+                                return
                             try:
                                 if rel == 1:
                                     cell.setText("Замер скорости активного прокси", True)
@@ -886,6 +895,28 @@ class GoodProxySpeedPlugin(BasePlugin):
                         _log("Speed rows hooked into ProxyListActivity list")
                     else:
                         _log(f"Speed rows hook incomplete: adapter={adapter_hooked} click={click_hooked}")
+
+                    # Хук на TextDetailProxyCell.setProxy: подставляет замеренную скорость
+                    # прямо в заголовок ячейки прокси при любом обновлении строки.
+                    try:
+                        CellCls = _resolve_class("org.telegram.ui.ProxyListActivity$TextDetailProxyCell")
+                        if CellCls:
+                            class ProxyCellSetHook(MethodHook):
+                                def after_hooked_method(self, param):
+                                    if getattr(plugin, "_unloaded", False):
+                                        return
+                                    try:
+                                        proxy_arg = param.args[0] if param.args and len(param.args) > 0 else None
+                                        plugin._decorate_proxy_cell_with_speed(param.thisObject, proxy_arg)
+                                    except Exception:
+                                        pass
+
+                            for m in CellCls.getDeclaredMethods():
+                                if m.getName() == "setProxy":
+                                    _register_hook(m, ProxyCellSetHook())
+                            _log("Hooked TextDetailProxyCell.setProxy for speed labels")
+                    except Exception as e:
+                        _log(f"TextDetailProxyCell hook warn: {e}")
             except Exception as e:
                 _log(f"speed proxy list hook error: {e}")
 
@@ -1310,32 +1341,143 @@ class GoodProxySpeedPlugin(BasePlugin):
         except Exception:
             return True
 
+    def _load_speed_map(self):
+        try:
+            raw = self.get_setting("speed_results_json", "")
+            if raw:
+                data = json.loads(str(raw))
+                if isinstance(data, dict):
+                    return {str(k): str(v) for k, v in data.items() if k and v}
+        except Exception:
+            pass
+        return {}
+
+    def _save_speed_map(self):
+        try:
+            data = getattr(self, "_speed_map", None)
+            if isinstance(data, dict):
+                # Ограничиваем размер кэша до 300 последних записей
+                if len(data) > 300:
+                    keys = list(data.keys())[-300:]
+                    data = {k: data[k] for k in keys}
+                    self._speed_map = data
+                self.set_setting("speed_results_json", json.dumps(data, ensure_ascii=False))
+                return True
+        except Exception as e:
+            _log(f"save speed map error: {e}")
+        return False
+
+    def _decorate_proxy_cell_with_speed(self, cell, proxy_item=None):
+        """Дописывает замеренную скорость в заголовок ячейки TextDetailProxyCell."""
+        if cell is None or not self._speed_name_updates_enabled():
+            return False
+        speed_map = getattr(self, "_speed_map", None)
+        if not speed_map:
+            return False
+        info = proxy_item
+        if info is None:
+            for field_name in ("currentInfo", "proxyInfo", "currentProxy"):
+                try:
+                    info = get_private_field(cell, field_name)
+                    if info is not None:
+                        break
+                except Exception:
+                    pass
+                try:
+                    info = getattr(cell, field_name, None)
+                    if info is not None:
+                        break
+                except Exception:
+                    pass
+        if info is None:
+            return False
+        host, port, secret, proxy_type = _proxy_item_values(info)
+        if not host:
+            return False
+        key = _proxy_key(host, port, secret, proxy_type)
+        speed_text = speed_map.get(key)
+        if not speed_text:
+            return False
+        tv = None
+        for tv_field in ("textView", "titleTextView", "nameTextView"):
+            try:
+                tv = get_private_field(cell, tv_field)
+                if tv is not None:
+                    break
+            except Exception:
+                pass
+            try:
+                tv = getattr(cell, tv_field, None)
+                if tv is not None:
+                    break
+            except Exception:
+                pass
+        if tv is None:
+            return False
+        try:
+            current_text = str(tv.getText() or "")
+        except Exception:
+            current_text = ""
+        new_text = _proxy_speed_name_text(current_text, "", host, port, speed_text)
+        if new_text and new_text != current_text:
+            tv.setText(new_text)
+            return True
+        return False
+
     def _set_native_proxy_speed_name(self, record, speed_text):
         if not self._speed_name_updates_enabled():
             return None
         try:
-            controller = _get_proxy_controller()
             item = record.get("item")
-            if controller is None or item is None:
-                return False
-            current_name = getattr(item, "title", None) or get_private_field(item, "title") or ""
-            target_name = _proxy_speed_name_text(
-                current_name, record.get("display_host", ""), record.get("host", ""), record.get("port", 0), speed_text
-            )
-            for m_name in ("setProxyName", "setProxyTitle", "renameProxy"):
-                method = getattr(controller, m_name, None)
-                if callable(method):
+            host = record.get("host", "")
+            port = record.get("port", 0)
+            secret = record.get("secret", "")
+            proxy_type = record.get("proxy_type", "")
+            if item is not None and (not host or not secret):
+                ih, ip, isec, ipt = _proxy_item_values(item)
+                host = host or ih
+                port = port or ip
+                secret = secret or isec
+                proxy_type = proxy_type or ipt
+
+            saved_in_map = False
+            if host and speed_text:
+                key = _proxy_key(host, port, secret, proxy_type)
+                if not isinstance(getattr(self, "_speed_map", None), dict):
+                    self._speed_map = {}
+                self._speed_map[key] = str(speed_text)
+                saved_in_map = self._save_speed_map()
+
+            # Также пробуем нативные методы/поля (если поддерживаются сборкой клиента)
+            controller = _get_proxy_controller()
+            if controller is not None and item is not None:
+                current_name = ""
+                for fname in ("title", "name", "label", "customName"):
                     try:
-                        method(item, target_name)
+                        val = getattr(item, fname, None) or get_private_field(item, fname)
+                        if val:
+                            current_name = str(val)
+                            break
+                    except Exception:
+                        pass
+                target_name = _proxy_speed_name_text(
+                    current_name, record.get("display_host", ""), host, port, speed_text
+                )
+                for m_name in ("setProxyName", "setProxyTitle", "renameProxy", "setProxyLabel"):
+                    method = getattr(controller, m_name, None)
+                    if callable(method):
+                        try:
+                            method(item, target_name)
+                            return True
+                        except Exception:
+                            pass
+                for fname in ("title", "name", "label", "customName"):
+                    try:
+                        set_private_field(item, fname, target_name)
                         return True
                     except Exception:
                         pass
-            try:
-                set_private_field(item, "title", target_name)
-                return True
-            except Exception:
-                pass
-            return False
+            return bool(saved_in_map)
         except Exception as e:
             _log(f"set proxy speed name error: {e}")
             return False
@@ -1820,6 +1962,8 @@ class GoodProxySpeedPlugin(BasePlugin):
                 "display_host": ctx.get("host", ""),
                 "host": ctx.get("host", ""),
                 "port": ctx.get("port", 0),
+                "secret": ctx.get("secret", ""),
+                "proxy_type": ctx.get("proxy_type", ""),
             }
             host_label = ctx.get("host")
             done_ev = ctx.get("done_event")
