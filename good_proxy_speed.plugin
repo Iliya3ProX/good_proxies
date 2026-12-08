@@ -22,7 +22,7 @@ __id__ = "good_proxy_speed"
 __name__ = "Good Proxy Speed"
 __description__ = "Замер реальной скорости скачивания Telegram-прокси (одиночный и пакетный тест с TCP Window Warmup)."
 __author__ = "@MouXoziain & Gemini"
-__version__ = "1.2.2"
+__version__ = "1.2.3"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
 __icon__ = "msg2_speed"
@@ -330,6 +330,51 @@ def _speed_file_chunks(requested_bytes, file_size, chunk_bytes=512 * 1024):
     except Exception:
         return 0, []
     return target, list(range(0, target, chunk))
+
+
+_FILE_MIGRATE_RE = re.compile(r"FILE_MIGRATE_(\d+)", re.IGNORECASE)
+
+
+def _parse_file_migrate_dc(error_text):
+    match = _FILE_MIGRATE_RE.search(str(error_text or ""))
+    if not match:
+        return 0
+    try:
+        dc = int(match.group(1))
+        return dc if dc > 0 else 0
+    except Exception:
+        return 0
+
+
+def _build_ascii_translation_table():
+    alphabet = (string.ascii_letters + string.digits).encode("ascii")
+    return bytes(alphabet[i % len(alphabet)] for i in range(256))
+
+
+_ASCII_TRANS_TABLE = _build_ascii_translation_table()
+
+
+def _generate_random_ascii_bytes(size):
+    size = max(0, int(size or 0))
+    if size <= 0:
+        return b""
+    return os.urandom(size).translate(_ASCII_TRANS_TABLE)
+
+
+def _send_download_request(cm, req, delegate, flags, dc_id, connection_type):
+    """Call ConnectionsManager.sendRequest across both 9-arg and 8-arg Android signatures."""
+    flags_i = int(flags)
+    dc_i = int(dc_id)
+    conn_i = int(connection_type)
+    try:
+        return int(cm.sendRequest(req, delegate, None, None, None, flags_i, dc_i, conn_i, True))
+    except TypeError:
+        pass
+    try:
+        return int(cm.sendRequest(req, delegate, None, None, flags_i, dc_i, conn_i, True))
+    except TypeError:
+        pass
+    return int(cm.sendRequest(req, delegate, flags_i, conn_i))
 
 
 def _proxy_key(host, port, secret="", proxy_type="mtproto"):
@@ -931,7 +976,6 @@ class GoodProxySpeedPlugin(BasePlugin):
             # размером (база ± до 512 КБ, не меньше 1 МБ), без подписи
             target_size = base_size + random.randint(-512 * 1024, 512 * 1024)
             target_size = max(1024 * 1024, target_size)
-            letters = (string.ascii_letters + string.digits).encode("ascii")
 
             ApplicationLoader = jclass("org.telegram.messenger.ApplicationLoader")
             cache_dir = ApplicationLoader.applicationContext.getCacheDir().getAbsolutePath()
@@ -944,36 +988,42 @@ class GoodProxySpeedPlugin(BasePlugin):
             except Exception:
                 pass
 
-            chunk_size = 64 * 1024
+            chunk_size = 256 * 1024
             with open(file_path, "wb") as f:
                 written = 0
                 while written < target_size:
                     to_write = min(chunk_size, target_size - written)
-                    buf = bytearray(os.urandom(to_write))
-                    for i in range(to_write):
-                        buf[i] = letters[buf[i] % len(letters)]
-                    f.write(bytes(buf))
+                    f.write(_generate_random_ascii_bytes(to_write))
                     written += to_write
 
-            actual_mb = os.path.getsize(file_path) / (1024.0 * 1024.0)
+            actual_size = os.path.getsize(file_path)
+            actual_mb = actual_size / (1024.0 * 1024.0)
             label = f"{actual_mb:.1f} МБ"
 
+            prev_id = _parse_speed_message_id(self.get_setting("speed_test_message_id", ""))
             peer_id = get_user_config().getClientUserId()
             send_document(peer_id, file_path)
 
             self.set_setting("speed_test_message_id", "")
-            time.sleep(1.2)
-            found_id = self._find_speed_test_message_in_saved(target_size)
+            found_id = 0
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline:
+                if self._unload_event.wait(2.0):
+                    return
+                candidate_id = self._find_speed_test_message_in_saved(actual_size, min_msg_id=prev_id)
+                if candidate_id > 0:
+                    found_id = candidate_id
+                    break
             if found_id > 0:
                 self.set_setting("speed_test_message_id", str(found_id))
-                run_on_ui_thread(lambda: BulletinHelper.show_success(f"Тестовый файл ({label}) создан и отправлен в «Избранное»!"))
+                run_on_ui_thread(lambda: BulletinHelper.show_success(f"Тестовый файл ({label}) загружен в «Избранное» и готов к тесту!"))
             else:
-                run_on_ui_thread(lambda: BulletinHelper.show_success(f"Тестовый файл ({label}) отправлен в «Избранное»."))
+                run_on_ui_thread(lambda: BulletinHelper.show_info(f"Тестовый файл ({label}) ещё загружается в «Избранное». Дождитесь окончания отправки и запустите замер."))
         except Exception as e:
             _log(f"generate speed file error: {e}")
             run_on_ui_thread(lambda: BulletinHelper.show_error(f"Ошибка создания файла: {e}"))
 
-    def _find_speed_test_message_in_saved(self, expected_size=0):
+    def _find_speed_test_message_in_saved(self, expected_size=0, min_msg_id=0):
         try:
             UserConfig = jclass("org.telegram.messenger.UserConfig")
             ConnectionsManager = jclass("org.telegram.tgnet.ConnectionsManager")
@@ -992,6 +1042,8 @@ class GoodProxySpeedPlugin(BasePlugin):
 
             result = {"msg_id": 0}
             done = threading.Event()
+            min_id = int(min_msg_id or 0)
+            exp_size = int(expected_size or 0)
 
             class HistoryDelegate(dynamic_proxy(RequestDelegate)):
                 def run(_delegate, response, error):
@@ -1004,6 +1056,9 @@ class GoodProxySpeedPlugin(BasePlugin):
                             except Exception:
                                 items = list(msgs)
                             for m in items:
+                                mid = int(getattr(m, "id", 0) or 0)
+                                if mid <= 0 or (min_id > 0 and mid <= min_id):
+                                    continue
                                 media = getattr(m, "media", None)
                                 doc = getattr(media, "document", None) if media else None
                                 if doc is not None:
@@ -1024,14 +1079,18 @@ class GoodProxySpeedPlugin(BasePlugin):
                                                     break
                                     except Exception:
                                         file_name = ""
-                                    is_match = (
+                                    name_match = (
                                         "speed_test_asset" in file_name
                                         or "Good Proxy" in msg_text
                                         or "speed_test_asset" in msg_text
-                                        or (expected_size > 0 and abs(doc_size - expected_size) < 4096)
                                     )
+                                    size_match = exp_size > 0 and abs(doc_size - exp_size) < 4096
+                                    if exp_size > 0:
+                                        is_match = (name_match and size_match) or size_match
+                                    else:
+                                        is_match = name_match
                                     if is_match:
-                                        result["msg_id"] = int(getattr(m, "id", 0) or 0)
+                                        result["msg_id"] = mid
                                         break
                     done.set()
 
@@ -1143,10 +1202,45 @@ class GoodProxySpeedPlugin(BasePlugin):
             pass
         return type(error).__name__
 
+    def _arm_speed_timer(self, ctx, timeout_sec=20.0, reason="Нет данных от прокси более 20 сек; тест остановлен."):
+        with ctx["lock"]:
+            if not ctx.get("active", False):
+                return
+            old_timer = ctx.get("timer")
+            if old_timer is not None:
+                try:
+                    old_timer.cancel()
+                except Exception:
+                    pass
+            remaining = float(ctx.get("deadline", 0.0)) - time.monotonic()
+            if remaining <= 0.1:
+                ctx["timer"] = None
+                run_on_queue(
+                    lambda c=ctx: self._finish_speed_context(c, error="Превышен общий лимит времени теста (90 сек)."),
+                    PLUGINS_QUEUE,
+                )
+                return
+            wait_sec = min(float(timeout_sec), remaining)
+            msg = reason if wait_sec < remaining else "Превышен общий лимит времени теста (90 сек)."
+            timer = threading.Timer(
+                wait_sec,
+                lambda c=ctx, m=msg: self._finish_speed_context(c, error=m),
+            )
+            timer.daemon = True
+            ctx["timer"] = timer
+            timer.start()
+
     def _on_check_current_proxy_speed(self, context=None):
         if getattr(self, "_unloaded", False):
             return
-        if getattr(self, "_bulk_speed_busy", False) or getattr(self, "_speed_context", None) is not None:
+        active_ctx = getattr(self, "_speed_context", None)
+        if active_ctx is not None:
+            age = time.monotonic() - float(active_ctx.get("created_at", 0.0))
+            if age >= 2.0:
+                self._finish_speed_context(active_ctx, cancelled=True)
+                return
+            return _notify("info", "Тест скорости уже запускается…")
+        if getattr(self, "_bulk_speed_busy", False):
             return _notify("info", "Тест скорости уже выполняется.")
         try:
             chunks_idx = int(self.get_setting("speed_test_chunks", 2))
@@ -1156,8 +1250,28 @@ class GoodProxySpeedPlugin(BasePlugin):
         labels = ["2 МБ", "5 МБ", "10 МБ"]
         if chunks_idx < 0 or chunks_idx >= len(sizes):
             chunks_idx = 2
-        _notify("info", f"Скачиваю тестовый файл через Telegram ({labels[chunks_idx]})…")
+        _notify("info", f"Замер скорости ({labels[chunks_idx]}): прогрев и скачивание… (повторное нажатие — отмена)")
         run_on_queue(self._do_check_current_speed, PLUGINS_QUEUE)
+
+    def _request_speed_message(self, ctx, message_id):
+        RequestDelegate = jclass("org.telegram.tgnet.RequestDelegate")
+        request = TLRPC.TL_messages_getMessages()
+        request.id.add(Integer(int(message_id)))
+        plugin = self
+
+        class MessageDelegate(dynamic_proxy(RequestDelegate)):
+            def run(_delegate, response, error):
+                plugin._on_speed_message_response(ctx, response, error)
+
+        delegate = MessageDelegate()
+        with ctx["lock"]:
+            if not ctx.get("active", False):
+                return
+            ctx["message_id"] = int(message_id)
+            ctx["delegates"].append(delegate)
+            req_id = ctx["cm"].sendRequest(request, delegate, 2)
+            if req_id is not None:
+                ctx["request_ids"].append(int(req_id))
 
     def _do_check_current_speed(self):
         ctx = None
@@ -1173,7 +1287,7 @@ class GoodProxySpeedPlugin(BasePlugin):
             if message_id <= 0:
                 return _notify(
                     "error",
-                    "Тестовый файл не найден. В меню выбора прокси нажмите иконку загрузки — тестовый файл отправится в «Избранное».",
+                    "Тестовый файл не найден. В меню прокси нажмите «Сгенерировать тестовый файл».",
                 )
 
             SC = _shared_config()
@@ -1198,7 +1312,8 @@ class GoodProxySpeedPlugin(BasePlugin):
                 return _notify("error", "Тест не запущен: не удалось определить активный прокси.")
 
             host, port, _secret, _proxy_type = _proxy_item_values(cp)
-            if not host or not port:
+            is_web = str(_proxy_type or "").lower() == "web"
+            if not host or (not port and not is_web):
                 return _notify("error", "Не удалось определить адрес активного прокси для теста скорости.")
             proxy_settings = _proxy_settings_for_item(cp, host, port, _secret, _proxy_type)
 
@@ -1213,13 +1328,13 @@ class GoodProxySpeedPlugin(BasePlugin):
 
             UserConfig = jclass("org.telegram.messenger.UserConfig")
             ConnectionsManager = jclass("org.telegram.tgnet.ConnectionsManager")
-            RequestDelegate = jclass("org.telegram.tgnet.RequestDelegate")
             cm = ConnectionsManager.getInstance(UserConfig.selectedAccount)
             try:
                 current_user_id = int(get_user_config().getClientUserId())
             except Exception:
                 current_user_id = 0
 
+            now = time.monotonic()
             ctx = {
                 "active": True,
                 "lock": threading.RLock(),
@@ -1228,53 +1343,112 @@ class GoodProxySpeedPlugin(BasePlugin):
                 "cm": cm,
                 "connections_class": ConnectionsManager,
                 "host": str(host),
-                "port": int(port),
+                "port": int(port or 0),
                 "proxy_item": cp,
                 "secret": str(_secret or ""),
                 "proxy_type": str(_proxy_type or ""),
                 "proxy_settings": proxy_settings,
                 "message_id": int(message_id),
+                "retried_message_lookup": False,
                 "current_user_id": current_user_id,
                 "requested_bytes": sizes[chunks_idx],
                 "size_label": labels[chunks_idx],
-                "started": 0.0,
-                "pending": 0,
-                "total_bytes": 0,
+                "created_at": now,
+                "deadline": now + 90.0,
+                "measure_started": 0.0,
                 "file_size": 0,
                 "target_bytes": 0,
+                "chunk_size": 512 * 1024,
+                "loc": None,
+                "dc_id": 0,
+                "conn_types": (2, 2),
+                "queue": [],
+                "in_flight": 0,
+                "max_in_flight": 2,
+                "next_conn_idx": 0,
+                "warmup_mode": False,
+                "warmup_done": False,
+                "measured_bytes": 0,
+                "migrated": False,
                 "timer": None,
             }
             self._speed_context = ctx
-            timer = threading.Timer(
-                90.0,
-                lambda c=ctx: self._finish_speed_context(c, error="Таймаут ответа Telegram; тест остановлен."),
-            )
-            timer.daemon = True
-            ctx["timer"] = timer
-            timer.start()
-
-            request = TLRPC.TL_messages_getMessages()
-            request.id.add(Integer(int(message_id)))
-            plugin = self
-
-            class MessageDelegate(dynamic_proxy(RequestDelegate)):
-                def run(_delegate, response, error):
-                    plugin._on_speed_message_response(ctx, response, error)
-
-            delegate = MessageDelegate()
-            with ctx["lock"]:
-                if not ctx.get("active", False):
-                    return
-                ctx["delegates"].append(delegate)
-                req_id = cm.sendRequest(request, delegate, 2)
-                if req_id is not None:
-                    ctx["request_ids"].append(int(req_id))
+            self._arm_speed_timer(ctx, timeout_sec=20.0, reason="Таймаут ответа Telegram при поиске файла.")
+            self._request_speed_message(ctx, message_id)
         except Exception as e:
             _log(f"do check current speed error: {e}")
             if ctx is not None:
                 self._finish_speed_context(ctx, error=f"Ошибка подготовки теста: {type(e).__name__}")
             else:
                 _notify("error", f"Ошибка подготовки теста: {type(e).__name__}")
+
+    def _retry_find_speed_message(self, ctx):
+        def _worker():
+            if not self._speed_context_is_active(ctx):
+                return
+            try:
+                self.set_setting("speed_test_message_id", "")
+                found_id = self._find_speed_test_message_in_saved(0)
+                if not self._speed_context_is_active(ctx):
+                    return
+                if found_id > 0:
+                    self.set_setting("speed_test_message_id", str(found_id))
+                    self._arm_speed_timer(ctx, timeout_sec=20.0, reason="Таймаут ответа Telegram при повторном поиске файла.")
+                    self._request_speed_message(ctx, found_id)
+                else:
+                    self._finish_speed_context(
+                        ctx,
+                        error="Тестовый файл удалён или не найден в «Избранном». Нажмите «Сгенерировать тестовый файл».",
+                    )
+            except Exception as e:
+                self._finish_speed_context(ctx, error=f"Не удалось найти тестовый файл: {type(e).__name__}")
+
+        run_on_queue(_worker, PLUGINS_QUEUE)
+
+    def _dispatch_next_speed_chunks(self, ctx):
+        """Send next upload.getFile chunks respecting warmup (1 chunk) and pipeline window (2 chunks)."""
+        RequestDelegate = jclass("org.telegram.tgnet.RequestDelegate")
+        plugin = self
+        to_send = []
+        with ctx["lock"]:
+            if not ctx.get("active", False):
+                return
+            limit_in_flight = 1 if (ctx.get("warmup_mode") and not ctx.get("warmup_done")) else int(ctx.get("max_in_flight", 2))
+            while ctx["in_flight"] < limit_in_flight and ctx["queue"]:
+                offset = ctx["queue"].pop(0)
+                is_warmup = bool(ctx.get("warmup_mode") and not ctx.get("warmup_done"))
+                conn_types = ctx["conn_types"]
+                c_idx = int(ctx.get("next_conn_idx", 0))
+                ctx["next_conn_idx"] = c_idx + 1
+                c_type = conn_types[0] if is_warmup else conn_types[c_idx % len(conn_types)]
+                ctx["in_flight"] += 1
+                to_send.append((offset, is_warmup, c_type, int(ctx["dc_id"]), int(ctx["chunk_size"]), ctx["loc"]))
+
+        cm = ctx["cm"]
+        flags = 2  # ConnectionsManager.RequestFlagFailOnServerErrors
+        for offset, is_warmup, c_type, dc_id, chunk_size, loc in to_send:
+            try:
+                req = TLRPC.TL_upload_getFile()
+                req.location = loc
+                req.offset = int(offset)
+                req.limit = int(chunk_size)
+                req.precise = False
+                req.cdn_supported = False
+
+                class ChunkDelegate(dynamic_proxy(RequestDelegate)):
+                    def run(_delegate, chunk_resp, chunk_err, _off=offset, _wu=is_warmup):
+                        plugin._on_speed_chunk_response(ctx, chunk_resp, chunk_err, _off, _wu)
+
+                delegate = ChunkDelegate()
+                with ctx["lock"]:
+                    if not ctx.get("active", False):
+                        return
+                    ctx["delegates"].append(delegate)
+                    req_id = _send_download_request(cm, req, delegate, flags, dc_id, c_type)
+                    ctx["request_ids"].append(int(req_id))
+            except Exception as e:
+                _log(f"dispatch speed chunk error: {e}")
+                return self._finish_speed_context(ctx, error=f"Сбой отправки запроса: {type(e).__name__}")
 
     def _on_speed_message_response(self, ctx, response, error):
         if not self._speed_context_is_active(ctx):
@@ -1283,13 +1457,21 @@ class GoodProxySpeedPlugin(BasePlugin):
             return self._finish_speed_context(ctx, error=f"Не удалось получить тестовый файл: {self._safe_tg_error(error)}")
         try:
             messages = getattr(response, "messages", None)
-            if not messages or messages.size() == 0:
-                return self._finish_speed_context(ctx, error="Сообщение с файлом не найдено в Telegram.")
-            message = messages.get(0)
-            media = getattr(message, "media", None)
-            doc = getattr(media, "document", None) if media else None
+            doc = None
+            if messages and messages.size() > 0:
+                message = messages.get(0)
+                media = getattr(message, "media", None)
+                doc = getattr(media, "document", None) if media else None
             if doc is None:
-                return self._finish_speed_context(ctx, error="В сообщении нет Telegram-документа.")
+                with ctx["lock"]:
+                    already_retried = bool(ctx.get("retried_message_lookup", False))
+                    ctx["retried_message_lookup"] = True
+                if not already_retried:
+                    return self._retry_find_speed_message(ctx)
+                return self._finish_speed_context(
+                    ctx,
+                    error="Тестовый файл не найден в «Избранном». Нажмите «Сгенерировать тестовый файл».",
+                )
 
             file_size = int(getattr(doc, "size", 0) or 0)
             dc_id = int(getattr(doc, "dc_id", 0) or 0)
@@ -1297,9 +1479,10 @@ class GoodProxySpeedPlugin(BasePlugin):
             access_hash = int(getattr(doc, "access_hash", 0) or 0)
             file_ref = getattr(doc, "file_reference", None)
 
-            target_bytes, offsets = _speed_file_chunks(ctx["requested_bytes"], file_size)
+            chunk_size = 512 * 1024
+            target_bytes, offsets = _speed_file_chunks(ctx["requested_bytes"], file_size, chunk_size)
             if target_bytes <= 0 or not offsets:
-                return self._finish_speed_context(ctx, error="Размер файла равен нулю.")
+                return self._finish_speed_context(ctx, error="Размер тестового файла равен нулю.")
 
             loc = TLRPC.TL_inputDocumentFileLocation()
             loc.id = doc_id
@@ -1307,15 +1490,6 @@ class GoodProxySpeedPlugin(BasePlugin):
             loc.file_reference = file_ref
             loc.thumb_size = ""
 
-            chunk_size = 512 * 1024
-            ctx["file_size"] = file_size
-            ctx["target_bytes"] = target_bytes
-            ctx["document_dc_id"] = dc_id
-            ctx["pending"] = len(offsets)
-            ctx["total_bytes"] = 0
-            ctx["started"] = time.monotonic()
-
-            cm = ctx["cm"]
             conn_class = ctx["connections_class"]
             try:
                 conn_type = int(getattr(conn_class, "ConnectionTypeDownload", 2))
@@ -1325,29 +1499,25 @@ class GoodProxySpeedPlugin(BasePlugin):
                 conn_type_2 = int(getattr(conn_class, "ConnectionTypeDownload2", conn_type))
             except Exception:
                 conn_type_2 = conn_type
-            plugin = self
-            RequestDelegate = jclass("org.telegram.tgnet.RequestDelegate")
 
-            for idx, offset in enumerate(offsets):
-                req = TLRPC.TL_upload_getFile()
-                req.location = loc
-                req.offset = int(offset)
-                req.limit = chunk_size
-                req.precise = False
-                req.cdn_supported = False
-                c_type = conn_type if idx % 2 == 0 else conn_type_2
+            with ctx["lock"]:
+                if not ctx.get("active", False):
+                    return
+                ctx["file_size"] = file_size
+                ctx["target_bytes"] = target_bytes
+                ctx["chunk_size"] = chunk_size
+                ctx["loc"] = loc
+                ctx["dc_id"] = dc_id
+                ctx["conn_types"] = (conn_type, conn_type_2)
+                ctx["queue"] = list(offsets)
+                ctx["in_flight"] = 0
+                ctx["warmup_mode"] = len(offsets) > 1
+                ctx["warmup_done"] = False
+                ctx["measured_bytes"] = 0
+                ctx["measure_started"] = time.monotonic()
 
-                class ChunkDelegate(dynamic_proxy(RequestDelegate)):
-                    def run(_delegate, chunk_resp, chunk_err):
-                        plugin._on_speed_chunk_response(ctx, chunk_resp, chunk_err)
-
-                delegate = ChunkDelegate()
-                with ctx["lock"]:
-                    if not ctx.get("active", False):
-                        break
-                    ctx["delegates"].append(delegate)
-                    req_id = cm.sendRequest(req, delegate, None, None, 0, int(dc_id), int(c_type), True)
-                    ctx["request_ids"].append(int(req_id))
+            self._arm_speed_timer(ctx, timeout_sec=20.0, reason="Нет ответа от прокси при скачивании (20 сек).")
+            self._dispatch_next_speed_chunks(ctx)
         except Exception as e:
             _log(f"prepare speed download error: {e}")
             return self._finish_speed_context(ctx, error=f"Сбой загрузки: {type(e).__name__}")
@@ -1367,7 +1537,7 @@ class GoodProxySpeedPlugin(BasePlugin):
         except Exception:
             return 0
 
-    def _on_speed_chunk_response(self, ctx, response, error):
+    def _on_speed_chunk_response(self, ctx, response, error, offset=0, is_warmup=False):
         received = 0
         if response is not None:
             received = self._byte_buffer_length(response)
@@ -1380,35 +1550,53 @@ class GoodProxySpeedPlugin(BasePlugin):
         if not self._speed_context_is_active(ctx):
             return
         if error is not None:
-            return self._finish_speed_context(ctx, error=f"Ошибка Telegram: {self._safe_tg_error(error)}")
+            err_text = self._safe_tg_error(error)
+            migrate_dc = _parse_file_migrate_dc(err_text)
+            if migrate_dc > 0:
+                retry_now = False
+                with ctx["lock"]:
+                    if ctx.get("active", False) and not ctx.get("migrated", False):
+                        ctx["migrated"] = True
+                        ctx["dc_id"] = migrate_dc
+                        ctx["in_flight"] = max(0, int(ctx.get("in_flight", 0)) - 1)
+                        ctx["queue"].insert(0, int(offset))
+                        if is_warmup:
+                            ctx["warmup_done"] = False
+                        retry_now = True
+                if retry_now:
+                    self._arm_speed_timer(ctx, timeout_sec=20.0)
+                    return self._dispatch_next_speed_chunks(ctx)
+            return self._finish_speed_context(ctx, error=f"Ошибка Telegram: {err_text}")
         if received <= 0:
             return self._finish_speed_context(ctx, error="Telegram вернул пустой фрагмент.")
 
+        done = False
+        measured_bytes = 0
+        elapsed = 0.001
         with ctx["lock"]:
             if not ctx.get("active", False):
                 return
-            ctx["total_bytes"] += int(received)
-            ctx["completed"] = int(ctx.get("completed", 0)) + 1
-            ctx["pending"] = max(0, int(ctx.get("pending", 0)) - 1)
-            # TCP Window Warmup: отбрасываем чанк 0
-            if ctx.get("completed") == 1 and int(ctx.get("pending", 0)) > 0:
-                ctx["warmup_time"] = time.monotonic()
-                ctx["warmup_bytes"] = int(received)
-            done = ctx["pending"] == 0
-            total_bytes = int(ctx["total_bytes"])
-            warmup_time = ctx.get("warmup_time")
-            warmup_bytes = int(ctx.get("warmup_bytes", 0))
-            completed = int(ctx.get("completed", 0))
-        if done:
-            if warmup_time is not None and completed > 1 and int(ctx.get("target_bytes", 0)) > 512 * 1024:
-                elapsed = max(0.001, time.monotonic() - warmup_time)
-                measured_bytes = max(1, total_bytes - warmup_bytes)
+            ctx["in_flight"] = max(0, int(ctx.get("in_flight", 0)) - 1)
+            if is_warmup and not ctx.get("warmup_done", False):
+                # Прогревочный чанк завершён: стартуем чистый замер на разогретом TCP-соединении
+                ctx["warmup_done"] = True
+                ctx["measure_started"] = time.monotonic()
+                ctx["measured_bytes"] = 0
             else:
-                elapsed = max(0.001, time.monotonic() - float(ctx.get("started", time.monotonic())))
-                measured_bytes = total_bytes
+                ctx["measured_bytes"] = int(ctx.get("measured_bytes", 0)) + int(received)
+
+            if ctx["in_flight"] == 0 and not ctx["queue"]:
+                done = True
+                measured_bytes = int(ctx.get("measured_bytes", 0)) or int(received)
+                elapsed = max(0.001, time.monotonic() - float(ctx.get("measure_started", time.monotonic())))
+
+        if done:
             return self._finish_speed_context(ctx, total_bytes=measured_bytes, elapsed=elapsed)
 
-    def _finish_speed_context(self, ctx, total_bytes=None, elapsed=None, error=None):
+        self._arm_speed_timer(ctx, timeout_sec=20.0)
+        self._dispatch_next_speed_chunks(ctx)
+
+    def _finish_speed_context(self, ctx, total_bytes=None, elapsed=None, error=None, cancelled=False):
         try:
             with ctx["lock"]:
                 if not ctx.get("active", False):
@@ -1424,12 +1612,14 @@ class GoodProxySpeedPlugin(BasePlugin):
                     timer.cancel()
                 except Exception:
                     pass
-            if error:
+            if cancelled or error:
                 for rid in r_ids:
                     try:
                         cm.cancelRequest(int(rid), True)
                     except Exception:
                         pass
+                if cancelled:
+                    return _notify("info", "Тест скорости отменён.")
                 return _notify("error", f"Тест скорости не завершён: {str(error)[:180]}")
 
             speed_mbps, speed_text = _format_speed_mbps(total_bytes, elapsed)

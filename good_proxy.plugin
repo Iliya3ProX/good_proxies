@@ -22,7 +22,7 @@ __id__ = "good_proxy"
 __name__ = "Good Proxy"
 __description__ = "Сборщик рабочих прокси из открытых источников."
 __author__ = "@MouXoziain & Gemini"
-__version__ = "2.5.1"
+__version__ = "2.5.2"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
 __category__ = ["tools"]
@@ -76,8 +76,8 @@ SPEED_PLUGIN_URLS = [
 # SHA-256 эталонной версии speed-плагина (обновляется синхронно с этим плагином).
 # Если версия файла совпала с эталонной, а хеш нет — подмена, установка блокируется.
 # Новая версия без эталонного хеша ставится с предупреждением.
-SPEED_PLUGIN_PIN_VERSION = "1.2.2"
-SPEED_PLUGIN_SHA256 = "34d141428f4193a18484aded2545795d29cf7ac2d798725b135c7880aa787c64"
+SPEED_PLUGIN_PIN_VERSION = "1.2.3"
+SPEED_PLUGIN_SHA256 = "64a97f45946f09b44b79d966e547f72ec3b147176357a2629c29041cdebb93f3"
 
 
 def _extract_vless_keys(text):
@@ -1118,6 +1118,129 @@ def _proxy_item_available(item):
     return None
 
 
+def _proxy_item_checking(item):
+    """True, если клиент прямо сейчас пингует этот прокси."""
+    for accessor in ("isChecking", "getChecking"):
+        try:
+            method = getattr(item, accessor, None)
+            if callable(method):
+                value = method()
+                if value is not None:
+                    return bool(value)
+        except Exception:
+            pass
+    try:
+        value = getattr(item, "checking", None)
+        if value is None:
+            value = get_private_field(item, "checking")
+        if value is not None:
+            return bool(value)
+    except Exception:
+        pass
+    return False
+
+
+def _proxy_item_check_time(item):
+    """Timestamp последней проверки (int) или None, если поля нет у объекта."""
+    for accessor in ("getAvailableCheckTime", "getLastCheckTime"):
+        try:
+            method = getattr(item, accessor, None)
+            if callable(method):
+                value = method()
+                if value is not None:
+                    return int(value)
+        except Exception:
+            pass
+    for field_name in ("availableCheckTime", "lastCheckTime"):
+        try:
+            value = getattr(item, field_name, None)
+            if value is None:
+                value = get_private_field(item, field_name)
+            if value is not None:
+                return int(value)
+        except Exception:
+            pass
+    return None
+
+
+def _proxy_item_ping(item):
+    """Пинг в мс (int) или 0."""
+    for accessor in ("getPing",):
+        try:
+            method = getattr(item, accessor, None)
+            if callable(method):
+                value = method()
+                if value is not None:
+                    return int(value)
+        except Exception:
+            pass
+    try:
+        value = getattr(item, "ping", None)
+        if value is None:
+            value = get_private_field(item, "ping")
+        if value is not None:
+            return int(value)
+    except Exception:
+        pass
+    return 0
+
+
+def _proxy_item_check_status(item):
+    """True (пропингован, работает), False (пропингован, не отвечает) или None (не пропингован / проверяется).
+
+    Никогда не возвращает False для непропингованного ProxyInfo с дефолтным Java available=false.
+    """
+    if item is None:
+        return None
+    if _proxy_item_checking(item):
+        return None
+    checked_at = _proxy_item_check_time(item)
+    available = _proxy_item_available(item)
+    if checked_at is not None:
+        if checked_at <= 0:
+            return None
+        if available is not None:
+            return bool(available)
+        return True if _proxy_item_ping(item) > 0 else None
+    # У объекта нет поля availableCheckTime: доверяем только явному True / ping > 0,
+    # а False без timestamp считаем unknown, чтобы не удалить непропингованный прокси.
+    if available is True or _proxy_item_ping(item) > 0:
+        return True
+    return None
+
+
+def _collect_native_statuses(records_by_source):
+    """Объединяет статусы из нескольких списков (ProxyController + SharedConfig).
+
+    Возвращает (status_by_key, checking_keys).
+    Если запись проверяется сейчас хотя бы в одном списке — она в checking_keys и исключается из status_by_key.
+    Если в одном списке True, а в другом False — консервативно оставляем True.
+    """
+    status_by_key = {}
+    checking_keys = set()
+    for records in records_by_source or ():
+        for item, key in records or ():
+            if not key or item is None:
+                continue
+            try:
+                if _proxy_item_checking(item):
+                    checking_keys.add(key)
+                    status_by_key.pop(key, None)
+                    continue
+                if key in checking_keys:
+                    continue
+                st = _proxy_item_check_status(item)
+                if st is None:
+                    continue
+                if st is True:
+                    status_by_key[key] = True
+                elif key not in status_by_key:
+                    status_by_key[key] = False
+            except Exception:
+                continue
+    return status_by_key, checking_keys
+
+
 def _secret_variants(secret):
     """Варианты секрета для сверки: регистр и ee-префикс (FakeTLS)."""
     text = str(secret or "").strip()
@@ -1182,7 +1305,7 @@ def _evict_unavailable_proxies(shared_config, proxy_controller, proxy_list, need
             key = _proxy_key(host, port, secret, proxy_type)
             if key in keep_keys:
                 continue
-            if _proxy_item_available(item) is False:
+            if _proxy_item_check_status(item) is False:
                 candidates.append((index, item, key, f"{host}:{port}"))
         except Exception:
             continue
@@ -2307,9 +2430,9 @@ class ProxyManagerPlugin(BasePlugin):
 
     def _on_cleanup_nonworking_click(self, _view=None):
         if getattr(self, "_cleanup_busy", False):
-            return _notify("info", "Нативная проверка прокси уже выполняется.")
+            return _notify("info", "Проверка нерабочих прокси уже выполняется.")
         self._cleanup_busy = True
-        _notify("info", "Запускаю штатную MTProto-проверку Telegram для списка прокси (может занять несколько минут)…")
+        _notify("info", "Проверяю статусы прокси…")
         run_on_queue(self._do_cleanup_nonworking_proxies, PLUGINS_QUEUE)
 
     def _do_cleanup_nonworking_proxies(self):
@@ -2328,7 +2451,7 @@ class ProxyManagerPlugin(BasePlugin):
             if controller_list is None or count is None:
                 return _report_error("Очистка остановлена: не удалось прочитать ProxyController.getProxyList().")
             if count == 0:
-                return _notify("info", "Список ProxyController пуст; проверять нечего.")
+                return _notify("info", "Список прокси пуст; проверять нечего.")
 
             candidates, remove_signatures = _proxy_remove_candidates(proxy_controller)
             if not candidates:
@@ -2341,6 +2464,7 @@ class ProxyManagerPlugin(BasePlugin):
                 )
 
             controller_records = []
+            controller_items = []
             controller_keys = set()
             for index in range(count):
                 item = _proxy_list_item(controller_list, index)
@@ -2355,10 +2479,11 @@ class ProxyManagerPlugin(BasePlugin):
                         continue
                     controller_keys.add(key)
                     controller_records.append((index, item, host, port, proxy_type, key))
+                    controller_items.append((item, key))
                 except Exception:
                     continue
             if not controller_records:
-                return _notify("info", "В ProxyController нет записей с адресом и портом для проверки.")
+                return _notify("info", "В списке нет записей с адресом и портом для проверки.")
 
             current_proxy = None
             try:
@@ -2393,201 +2518,145 @@ class ProxyManagerPlugin(BasePlugin):
                     "Чтобы не удалить его случайно, список не изменён."
                 )
 
-            # Telegram's stock checkProxyList reads SharedConfig.proxyList. Reset
-            # its result timestamps, then post the same notification used by the
-            # native proxy screen. Results are genuine client MTProto checks, not TCP.
+            # Читаем статусы из обоих источников (ProxyController + SharedConfig),
+            # НЕ сбрасывая готовые пинги и НЕ блокируясь, если часть прокси ещё проверяется.
+            shared_items = []
             shared_list = _get_shared_config_proxy_list(SC)
             shared_count = _proxy_list_size(shared_list)
-            if shared_list is None or shared_count is None or shared_count == 0:
-                return _report_error(
-                    "Нативная MTProto-проверка недоступна: SharedConfig.proxyList пуст или не читается. "
-                    "Ни один прокси не удалён."
-                )
-
-            native_records = []
-            for index in range(shared_count):
-                item = _proxy_list_item(shared_list, index)
-                if item is None:
-                    continue
-                try:
-                    host, port, secret, proxy_type = _proxy_item_values(item)
-                    if not host or not (port or str(proxy_type or "").lower() == "web"):
+            if shared_list is not None and shared_count:
+                for index in range(shared_count):
+                    item = _proxy_list_item(shared_list, index)
+                    if item is None:
                         continue
-                    key = _proxy_key(host, port, secret, proxy_type)
-                    native_records.append((item, key))
-                except Exception:
-                    continue
-            if not native_records:
-                return _report_error(
-                    "В SharedConfig.proxyList нет записей для нативной проверки. "
-                    "Ни один прокси не удалён."
-                )
+                    try:
+                        host, port, secret, proxy_type = _proxy_item_values(item)
+                        if not host or not (port or str(proxy_type or "").lower() == "web"):
+                            continue
+                        key = _proxy_key(host, port, secret, proxy_type)
+                        if key in controller_keys:
+                            shared_items.append((item, key))
+                    except Exception:
+                        continue
 
-            already_checking = []
-            for item, key in native_records:
-                try:
-                    if bool(getattr(item, "checking", False)):
-                        already_checking.append(key)
-                except Exception:
-                    continue
-            if already_checking:
-                return _notify(
-                    "info",
-                    f"Штатная проверка Telegram уже выполняется ({len(set(already_checking))} записей). "
-                    "Дождитесь её завершения и повторите очистку; список не изменён.",
-                )
+            def _read_snapshot_on_ui():
+                ready = threading.Event()
+                box = [({}, set())]
 
-            native_items = []
-            reset_errors = 0
-            for item, key in native_records:
-                try:
-                    item.availableCheckTime = 0
-                    item.checking = False
-                    native_items.append((item, key))
-                except Exception:
-                    reset_errors += 1
-            if not native_items:
-                return _report_error(
-                    "Не удалось сбросить статусы SharedConfig для нативной проверки. "
-                    "Ни один прокси не удалён."
-                )
-            unique_native_keys = {key for _item, key in native_items}
-            target_native_keys = unique_native_keys & controller_keys
-            if not target_native_keys:
-                return _report_error(
-                    "Списки SharedConfig и ProxyController не содержат совпадающих прокси; "
-                    "MTProto-проверка не запущена, ничего не удалено."
-                )
+                def _job():
+                    try:
+                        box[0] = _collect_native_statuses((controller_items, shared_items))
+                    finally:
+                        ready.set()
 
-            triggered = threading.Event()
-            trigger_errors = []
+                run_on_ui_thread(_job)
+                if not ready.wait(timeout=5.0):
+                    return None, None
+                return box[0]
 
-            def _post_native_check():
-                try:
-                    NotificationCenter = jclass("org.telegram.messenger.NotificationCenter")
-                    NotificationCenter.getGlobalInstance().postNotificationName(
-                        NotificationCenter.proxySettingsChanged
+            def _build_summary(status_by_key, checking_keys, extra_note=""):
+                (
+                    keys_to_remove,
+                    available_keys,
+                    unavailable_keys,
+                    unknown_keys,
+                    active_kept,
+                ) = _native_cleanup_decision(status_by_key, controller_keys, current_key)
+                summary = (
+                    f"Всего прокси: {len(controller_records)}; "
+                    f"пропинговано: {len(status_by_key)}; "
+                    f"отвечает: {len(available_keys)}; "
+                    f"не отвечает: {len(unavailable_keys)}; "
+                    f"не пропинговано/проверяется: {len(unknown_keys)}; "
+                    f"к удалению: {len(keys_to_remove)}."
+                )
+                if extra_note:
+                    summary += " " + extra_note
+                if unknown_keys:
+                    summary += " Непропингованные и проверяемые прокси сохранены."
+                if active_kept:
+                    summary += " Текущий выбранный прокси оставлен."
+                return keys_to_remove, summary
+
+            status_by_key, checking_keys = _read_snapshot_on_ui()
+            if status_by_key is None:
+                return _report_error("Не удалось прочитать статусы прокси с UI-потока. Список не изменён.")
+
+            # Если хотя бы часть прокси уже пропингована — работаем мгновенно без ожидания.
+            if status_by_key:
+                keys_to_remove, summary = _build_summary(status_by_key, checking_keys)
+                if not keys_to_remove:
+                    return _notify("success", summary + " Нерабочих среди пропингованных не найдено; список не изменён.")
+                background_started[0] = True
+                self._show_cleanup_confirmation(keys_to_remove, summary)
+                return
+
+            # Ни один прокси ещё не пропингован: запускаем нативную проверку (если ещё не идёт)
+            # и ждём короткое окно до появления результатов, не требуя 100% завершения.
+            if not checking_keys:
+                triggered = threading.Event()
+                trigger_errors = []
+
+                def _post_native_check():
+                    try:
+                        NotificationCenter = jclass("org.telegram.messenger.NotificationCenter")
+                        NotificationCenter.getGlobalInstance().postNotificationName(
+                            NotificationCenter.proxySettingsChanged
+                        )
+                    except Exception as e:
+                        trigger_errors.append(type(e).__name__)
+                    finally:
+                        triggered.set()
+
+                run_on_ui_thread(_post_native_check)
+                if not triggered.wait(timeout=6.0) or trigger_errors:
+                    return _notify(
+                        "info",
+                        "Прокси ещё не пропингованы. Откройте список прокси, дождитесь пинга части серверов и повторите.",
                     )
-                except Exception as e:
-                    trigger_errors.append(type(e).__name__)
-                finally:
-                    triggered.set()
 
-            run_on_ui_thread(_post_native_check)
-            if not triggered.wait(timeout=8.0):
-                return _report_error(
-                    "Не удалось запустить штатную проверку Telegram через UI. Ни один прокси не удалён."
-                )
-            if trigger_errors:
-                return _report_error(
-                    "Не удалось запустить штатную проверку Telegram (" + trigger_errors[0] + "). "
-                    "Ни один прокси не удалён."
-                )
+            _notify("info", "Прокси ещё не пропингованы — жду первые результаты штатной проверки Telegram (до 30 сек)…")
 
-            _notify(
-                "info",
-                f"Проверка запущена: Telegram проверяет список через MTProto; "
-                f"совпадающих с ProxyController записей: {len(target_native_keys)}. "
-                "Незавершённые результаты будут пропущены, а не удалены.",
-            )
-
-            def _poll_native_results():
+            def _poll_initial_results():
                 try:
                     started = time.monotonic()
                     last_progress = started
                     last_done = 0
-                    # Telegram checks the whole SharedConfig list in waves, even
-                    # though only the Controller-overlap keys are eligible here.
-                    waves = max(1, (len(unique_native_keys) + 3) // 4)
-                    timeout_sec = max(180.0, waves * 15.0 + 60.0)
-                    stalled = False
-                    timed_out = False
-                    status_by_key = {}
+                    timeout_sec = 30.0
+                    idle_after_results_sec = 8.0
+                    polled_status = {}
+                    polled_checking = set()
 
                     while True:
                         if getattr(self, "_unloaded", False) or self._unload_event.is_set():
                             self._cleanup_busy = False
                             return
-                        snapshot_ready = threading.Event()
-                        snapshot_box = [None]
-
-                        def _read_status_on_ui():
-                            snapshot = {}
-                            try:
-                                for item, key in native_items:
-                                    if key not in target_native_keys:
-                                        continue
-                                    try:
-                                        checked_at = int(getattr(item, "availableCheckTime", 0) or 0)
-                                        checking = bool(getattr(item, "checking", False))
-                                        if checked_at > 0 and not checking:
-                                            snapshot[key] = bool(getattr(item, "available", False))
-                                    except Exception:
-                                        continue
-                                snapshot_box[0] = snapshot
-                            finally:
-                                snapshot_ready.set()
-
-                        run_on_ui_thread(_read_status_on_ui)
-                        if not snapshot_ready.wait(timeout=5.0):
-                            now = time.monotonic()
-                            if now - started >= timeout_sec:
-                                timed_out = True
-                                break
-                            if now - last_progress >= 120.0:
-                                stalled = True
-                                break
-                            if self._unload_event.wait(0.5):
-                                self._cleanup_busy = False
-                                return
-                            continue
-                        status_by_key = snapshot_box[0] or {}
-                        done = len(status_by_key)
+                        snap_status, snap_checking = _read_snapshot_on_ui()
                         now = time.monotonic()
-                        if done > last_done:
-                            last_done = done
-                            last_progress = now
-                        if done >= len(target_native_keys):
-                            break
+                        if snap_status is not None:
+                            polled_status = snap_status
+                            polled_checking = snap_checking
+                            done = len(polled_status)
+                            if done > last_done:
+                                last_done = done
+                                last_progress = now
+                            if done >= len(controller_keys):
+                                break
+                            if done > 0 and (now - last_progress >= idle_after_results_sec):
+                                break
                         if now - started >= timeout_sec:
-                            timed_out = True
-                            break
-                        if now - last_progress >= 120.0:
-                            stalled = True
                             break
                         if self._unload_event.wait(1.0):
                             self._cleanup_busy = False
                             return
 
-                    (
-                        keys_to_remove,
-                        available_keys,
-                        unavailable_keys,
-                        unknown_keys,
-                        active_kept,
-                    ) = _native_cleanup_decision(status_by_key, controller_keys, current_key)
-
-                    summary = (
-                        f"Нативная MTProto-проверка: ProxyController {len(controller_records)}; "
-                        f"результат получен {len(status_by_key)}; отвечает {len(available_keys)}; "
-                        f"не отвечает {len(unavailable_keys)}; без результата {len(unknown_keys)}; "
-                        f"кандидатов на удаление {len(keys_to_remove)}."
-                    )
-                    if reset_errors:
-                        summary += f" Не удалось сбросить статусы {reset_errors} элементов SharedConfig."
-                    if timed_out:
-                        summary += " Достигнут лимит ожидания."
-                    elif stalled:
-                        summary += " Проверка остановилась без новых результатов."
-                    if unknown_keys:
-                        summary += " Записи без завершённого результата сохранены."
-                    if active_kept:
-                        summary += " Текущий выбранный прокси будет оставлен."
-
+                    keys_to_remove, summary = _build_summary(polled_status, polled_checking)
                     if not keys_to_remove:
                         self._cleanup_busy = False
-                        if not status_by_key:
-                            _report_error(summary + " Ничего не удалено; повторите проверку позже.")
+                        if not polled_status:
+                            _notify(
+                                "info",
+                                "Telegram ещё не завершил пинг прокси. Откройте список прокси и повторите очистку позже; список не изменён.",
+                            )
                         else:
                             _notify("success", summary + " Список не изменён.")
                         return
@@ -2597,17 +2666,16 @@ class ProxyManagerPlugin(BasePlugin):
                     self._cleanup_busy = False
                     _log(f"native proxy cleanup polling failed: {type(e).__name__}")
                     _report_error(
-                        f"Сбой получения результатов штатной MTProto-проверки: {type(e).__name__}. "
-                        "Список прокси не изменён."
+                        f"Сбой получения результатов проверки прокси: {type(e).__name__}. Список не изменён."
                     )
 
-            watcher = threading.Thread(target=_poll_native_results, name="GoodProxyNativeCheck", daemon=True)
+            watcher = threading.Thread(target=_poll_initial_results, name="GoodProxyNativeCheck", daemon=True)
             watcher.start()
             background_started[0] = True
         except Exception as e:
             _log(f"cleanup native check start failed: {type(e).__name__}")
             return _report_error(
-                f"Сбой запуска штатной MTProto-проверки: {type(e).__name__}. Ни один прокси не удалён."
+                f"Сбой проверки прокси: {type(e).__name__}. Ни один прокси не удалён."
             )
         finally:
             if not background_started[0]:
