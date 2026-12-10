@@ -11,7 +11,7 @@ import urllib.request
 from urllib.parse import parse_qs, urlparse
 
 from android_utils import log as _android_log, run_on_ui_thread
-from base_plugin import BasePlugin, MenuItemData, MenuItemType, MethodHook
+from base_plugin import BasePlugin, MethodHook
 from client_utils import PLUGINS_QUEUE, get_last_fragment, get_user_config, run_on_queue, send_document
 from hook_utils import find_class, get_private_field, set_private_field
 from java import dynamic_proxy, jclass
@@ -23,7 +23,7 @@ __id__ = "good_proxy_speed"
 __name__ = "Good Proxy Speed"
 __description__ = "Замер реальной скорости скачивания Telegram-прокси (одиночный и пакетный тест с TCP Window Warmup)."
 __author__ = "@MouXoziain & Gemini"
-__version__ = "1.3.2"
+__version__ = "1.3.3"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
 __icon__ = "msg2_speed"
@@ -687,25 +687,14 @@ class GoodProxySpeedPlugin(BasePlugin):
 
             _log(f"Plugin v{__version__} loading...")
 
-            # Меню: Скорость текущего прокси
-            try:
-                self.add_menu_item(MenuItemData(
-                    menu_type=MenuItemType.MAIN_MENU,
-                    text="Скорость текущего прокси",
-                    on_click=self._on_check_current_proxy_speed,
-                    icon="msg2_speed",
-                    priority=100,
-                ))
-            except Exception as e:
-                _log(f"add MAIN_MENU error: {e}")
-
             # Кнопки теста рядами списка ProxyListActivity: при активном
-            # good_proxy.plugin начинаются с orig+7, при автономной работе —
+            # good_proxy.plugin начинаются с orig+4, при автономной работе —
             # с orig (base_offset вычисляется динамически в SpeedCountHook).
             try:
                 AdapterCls = _resolve_class("org.telegram.ui.ProxyListActivity$ListAdapter")
                 ProxyListActivityCls = _resolve_class("org.telegram.ui.ProxyListActivity")
                 if AdapterCls and ProxyListActivityCls:
+                    setattr(sys, "_good_proxy_speed_active_rows", 4)
                     def _speed_orig_count(param):
                         act = get_private_field(param.thisObject, "this$0")
                         return int(get_private_field(act, "rowCount") or 0) if act else None
@@ -722,19 +711,16 @@ class GoodProxySpeedPlugin(BasePlugin):
                     def _lv_already_wrapped(lv):
                         marker = id(plugin)
                         try:
-                            if lv.getTag(_SPEED_CLICK_TAG_KEY) == marker:
-                                return True
+                            return lv.getTag(_SPEED_CLICK_TAG_KEY) == marker
                         except Exception:
-                            pass
-                        return id(lv) in plugin._wrapped_list_views
+                            return id(lv) in plugin._wrapped_list_views
 
                     def _mark_lv_wrapped(lv):
                         marker = id(plugin)
                         try:
                             lv.setTag(_SPEED_CLICK_TAG_KEY, marker)
                         except Exception:
-                            pass
-                        plugin._wrapped_list_views.add(id(lv))
+                            plugin._wrapped_list_views.add(id(lv))
 
                     class SpeedCountHook(MethodHook):
                         def after_hooked_method(self, param):
@@ -743,13 +729,17 @@ class GoodProxySpeedPlugin(BasePlugin):
                             orig = _speed_orig_count(param)
                             if orig is None:
                                 return
-                            current = int(param.getResult())
+                            res = param.getResult()
+                            try:
+                                current = int(res) if res is not None else orig
+                            except Exception:
+                                current = orig
                             main_rows = int(getattr(sys, "_good_proxy_active_rows", 0) or 0)
                             base = _speed_rows_base_offset(orig, current, main_rows=main_rows)
                             act = get_private_field(param.thisObject, "this$0")
                             if act is not None:
                                 plugin._speed_base_offsets[id(act)] = base - orig
-                            param.setResult(Integer(base + 4))
+                            param.setResult(Integer(max(current, base + 4)))
 
                     class SpeedViewTypeHook(MethodHook):
                         def before_hooked_method(self, param):
@@ -921,26 +911,18 @@ class GoodProxySpeedPlugin(BasePlugin):
                     except Exception as e:
                         _log(f"TextDetailProxyCell hook warn: {e}")
             except Exception as e:
+                setattr(sys, "_good_proxy_speed_active_rows", 0)
                 _log(f"speed proxy list hook error: {e}")
-
-            try:
-                self.add_menu_item(MenuItemData(
-                    menu_type=MenuItemType.DRAWER_MENU,
-                    text="Скорость текущего прокси",
-                    on_click=self._on_check_current_proxy_speed,
-                    icon="msg2_speed",
-                    priority=100,
-                ))
-            except Exception as e:
-                _log(f"add DRAWER_MENU error: {e}")
 
             _log(f"Plugin v{__version__} loaded successfully")
             self._check_plugin_update(manual=False)
         except Exception as e:
+            setattr(sys, "_good_proxy_speed_active_rows", 0)
             _log(f"on_plugin_load error: {e}")
 
     def on_plugin_unload(self):
         self._unloaded = True
+        setattr(sys, "_good_proxy_speed_active_rows", 0)
         ev = getattr(self, "_unload_event", None)
         if ev is not None:
             try:
