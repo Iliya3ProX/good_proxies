@@ -1,27 +1,27 @@
 {
- "generated_at": "2026-12-19 04:58",
+ "generated_at": "2026-12-19 11:58",
  "check_interval_hours": 6,
  "pool": {
-  "total": 7408,
-  "alive": 4038,
-  "dead": 3370
+  "total": 7463,
+  "alive": 3847,
+  "dead": 3616
  },
  "tiers": {
-  "tier1": 1261,
-  "tier2": 2764,
-  "tier3": 13,
-  "slow": 3059
+  "tier1": 1126,
+  "tier2": 2709,
+  "tier3": 12,
+  "slow": 2827
  },
  "nodes": {
-  "pinned": 2471,
-  "with_dead_nodes": 1827,
-  "total": 10691,
-  "alive": 6823
+  "pinned": 2585,
+  "with_dead_nodes": 1012,
+  "total": 10628,
+  "alive": 9367
  },
  "ping": {
-  "best": 11,
-  "p50": 2910,
-  "avg": 3013
+  "best": 17,
+  "p50": 2883,
+  "avg": 2936
  },
  "speed": {
   "tested": 0,
