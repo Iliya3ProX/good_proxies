@@ -1,34 +1,65 @@
 {
- "generated_at": "2026-12-20 10:47",
+ "generated_at": "2026-12-20 18:54",
  "check_interval_hours": 6,
  "pool": {
-  "total": 5568,
-  "alive": 4338,
-  "dead": 1230
+  "total": 7156,
+  "alive": 4443,
+  "dead": 2713
  },
  "tiers": {
-  "tier1": 1394,
-  "tier2": 2934,
-  "tier3": 10,
-  "slow": 4076
+  "tier1": 1490,
+  "tier2": 2940,
+  "tier3": 13,
+  "slow": 3247
  },
  "nodes": {
-  "pinned": 1102,
-  "with_dead_nodes": 602,
-  "total": 15762,
-  "alive": 14397
+  "pinned": 4392,
+  "with_dead_nodes": 1406,
+  "total": 21041,
+  "alive": 19353
  },
  "ping": {
   "best": 13,
-  "p50": 5412,
-  "avg": 5431
+  "p50": 2763,
+  "avg": 2835
  },
  "speed": {
-  "tested": 19,
-  "alive_share": 0,
-  "avg_mbs": 1.41,
+  "tested": 30,
+  "alive_share": 1,
+  "avg_mbs": 0.98,
   "best_mbs": 3.46
  },
- "countries": [],
- "web_alive": 48
+ "countries": [
+  {
+   "flag": "🇩🇪",
+   "cc": "DE",
+   "count": 2464
+  },
+  {
+   "flag": "🇧🇷",
+   "cc": "BR",
+   "count": 1933
+  },
+  {
+   "flag": "🇫🇮",
+   "cc": "FI",
+   "count": 27
+  },
+  {
+   "flag": "🇮🇷",
+   "cc": "IR",
+   "count": 9
+  },
+  {
+   "flag": "🇷🇺",
+   "cc": "RU",
+   "count": 3
+  },
+  {
+   "flag": "🇭🇰",
+   "cc": "HK",
+   "count": 2
+  }
+ ],
+ "web_alive": 53
 }
