@@ -10,7 +10,7 @@
       "name": "Good Proxy",
       "description": "Сборщик рабочих прокси из открытых источников.",
       "author": "@MouXoziain & Gemini",
-      "version": "2.6.3",
+      "version": "2.6.4",
       "category": [
         "tools"
       ],
@@ -18,9 +18,9 @@
       "app_version": ">=12.5.1",
       "sdk_version": ">=1.4.4.3",
       "icon": "OliverEmoji/21",
-      "sha256": "5869df4ef35e98cab5af3c0c0a01db3b3f929d9b9aba8e332f69f9cb7588df17",
-      "size": 162611,
-      "updated_at": "2026-12-20T07:51:35Z"
+      "sha256": "94baaf584348c7eadbfc654f3e9066763b4f7b0294c43310f7b73d920513f39e",
+      "size": 162737,
+      "updated_at": "2026-12-20T07:52:50Z"
     },
     {
       "id": "good_proxy_speed",
@@ -37,7 +37,7 @@
       "icon": "msg2_speed",
       "sha256": "ec293659fd0b78177cc70d0ad7503107640edaad43f21d75cc5d78fab8cc5e51",
       "size": 107456,
-      "updated_at": "2026-12-20T07:51:35Z"
+      "updated_at": "2026-12-20T07:52:50Z"
     },
     {
       "id": "th3_proxy_tools",
@@ -53,7 +53,7 @@
       "icon": "exteraPlugins/1",
       "sha256": "38e2e4434a2aa245a70dd2ec7845eeb8fe423b111b4de76c79248c1480b7642d",
       "size": 95376,
-      "updated_at": "2026-12-20T07:51:35Z"
+      "updated_at": "2026-12-20T07:52:50Z"
     }
   ]
 }
